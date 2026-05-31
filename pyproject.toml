@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "exoveil"
+version = "0.1.1"
+description = "Detecting single-transit exoplanets through learned stellar behaviour"
+readme = "README_PYPI.md"
+license = "MIT"
+authors = [{name = "Pratik Priyanshu", email = "pratikpriyanshu12345@gmail.com"}]
+requires-python = ">=3.9"
+keywords = ["exoplanet", "transit", "detection", "world-model", "astronomy", "machine-learning"]
+
+dependencies = [
+    "numpy>=1.21",
+    "scipy>=1.7",
+    "torch>=1.12",
+    "astropy>=5.0",
+    "requests>=2.25",
+    "matplotlib>=3.5",
+]
+
+[project.urls]
+Homepage = "https://github.com/pratikpriyanshu/exoveil"
+
+[tool.setuptools.packages.find]
+include = ["exoveil*"]
