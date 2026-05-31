@@ -1,0 +1,539 @@
+\documentclass{aa}
+
+\usepackage{graphicx}
+\usepackage{natbib}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\bibpunct{(}{)}{;}{a}{}{,}
+
+\newcommand{\exoveil}{\textsc{ExoVeil}}
+\newcommand{\ppm}{\,\mathrm{ppm}}
+
+\begin{document}
+
+\title{\exoveil{}: Detecting Single-Transit Exoplanets \\
+Through Learned Stellar Behaviour}
+
+\titlerunning{EXOVEIL}
+
+\author{P.~Priyanshu\inst{1}}
+
+\authorrunning{Priyanshu}
+
+\institute{SRH Hochschule, Heidelberg, Germany \\
+\email{pratikpriyanshu12345@gmail.com}}
+
+\date{}
+
+\abstract{
+We present \exoveil{}, a transit detection system that learns what a star's
+brightness \emph{should} look like and flags when reality disagrees. Unlike
+existing systems that require phase-folded input, \exoveil{} operates on raw
+flux time series and can detect planets that transit only once.
+
+A Transformer world model, trained on 16\,499 Kepler light curves with
+transit-masked self-supervised learning, predicts expected stellar flux.
+A matched-filter detector with variance weighting extracts transit signals
+from the prediction residuals. A learned classifier (XGBoost) separates
+planets from false positives, achieving AUC~0.938 on Kepler DR25.
+
+Applied to single-transit injection-recovery, \exoveil{} recovers 32\% of
+transits at $1000\ppm$ depth---a task where all classification-based systems
+score 0\% by construction. A blind search of 3\,737 Kepler stars yields
+179 new transit-like signals not present in the DR25 TCE catalogue, including
+46 monotransit candidates. Applied without retraining to 47 confirmed TESS
+planets in the PLATO LOPS2 field, \exoveil{} achieves 100\% recovery,
+demonstrating zero-shot cross-mission transfer. At PLATO's 25-second cadence,
+detection reaches $100\ppm$---approaching the Earth-analog regime.
+
+We provide the first application of conformal prediction to transit detection
+(95.9\% empirical coverage) and release the system as \texttt{pip install
+exoveil} with pretrained weights and a candidate catalogue.
+}
+
+\keywords{planets and satellites: detection -- methods: data analysis -- techniques: photometric}
+
+\maketitle
+
+%----------------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+%----------------------------------------------------------------------
+
+The Kepler mission observed nearly 200\,000 stars over four years and produced
+roughly 34\,000 threshold crossing events---periodic dips in brightness
+that might be planetary transits \citep{thompson2018}. The Transiting Exoplanet
+Survey Satellite (TESS) has since generated over 147\,000 TCEs
+\citep{guerrero2021}. Most of these signals are not planets. They are eclipsing
+binaries, instrumental artefacts, or stellar variability masquerading as
+transits. Separating the real from the false is the vetting problem, and machine
+learning has become the standard tool for solving it.
+
+The current generation of ML vetting systems---ExoMiner
+\citep{valizadegan2022}, AstroNet \citep{shallue2018}, ExoNet
+\citep{islam2026}, RAVEN \citep{hadjigeorghiou2025}---are all classifiers.
+They take a phase-folded light curve and output a probability that it is a
+planet. They work well: ExoMiner achieves AUC~0.98 and has validated 301 new
+planets.
+
+But this approach has a structural limitation: it requires a known period. If a
+planet transits its star only once during the observation window---a common
+scenario for long-period planets in TESS's 27-day sectors---there is nothing to
+fold. The classifier cannot even attempt detection.
+
+This matters because the planets we most want to find are exactly the ones that
+transit rarely. An Earth-like planet orbiting a Sun-like star has a period of
+roughly 365 days. In a 27-day TESS sector, it transits at most once. In PLATO's
+planned two-year stare at a single field, it transits perhaps twice. These are
+the targets that drive the design of billion-euro missions, yet no existing ML
+system can detect them from a single transit event.
+
+In this paper we take a different approach. Rather than classifying light curves,
+we learn to predict them. We train a world model---a Transformer-based sequence
+model---to predict a star's expected brightness at each timestep given its
+history. The model learns normal stellar photometric behaviour. A planetary
+transit appears as a systematic negative deviation in the prediction residuals.
+
+We go beyond demonstrating this as a proof of concept. We train on 16\,499
+Kepler stars using transit-masked self-supervised learning, apply matched
+filtering with variance weighting to the residuals, and conduct a blind search
+that identifies 179 new transit-like signals in Kepler data not present in the
+DR25 TCE catalogue. We validate cross-mission transfer by recovering all 47
+confirmed TESS planets in the PLATO LOPS2 field without any retraining. And
+we demonstrate that at PLATO's 25-second cadence, detection sensitivity reaches
+$100\ppm$---within reach of the Earth-analog regime.
+
+The prediction-based paradigm is not new in astrophysics: \citet{muthukrishna2022}
+applied it to supernova detection in transient surveys. We adapt it to exoplanet
+transits, where signals are 10--100$\times$ shallower and confounding sources
+mimic the target signal far more closely.
+
+We release \exoveil{} as an open-source Python package
+(\texttt{pip install exoveil}) with pretrained weights, a candidate catalogue,
+and a demonstration notebook.
+
+
+%----------------------------------------------------------------------
+\section{Related work}
+\label{sec:related}
+%----------------------------------------------------------------------
+
+\subsection{Classification-based transit vetting}
+
+The dominant paradigm treats transit vetting as binary classification on
+phase-folded light curves. AstroNet \citep{shallue2018} pioneered this with a
+two-column CNN processing global and local views. ExoMiner
+\citep{valizadegan2022} extended the approach with multiple diagnostic branches
+and validated 301 new Kepler planets. ExoMiner++ \citep{valizadegan2025} adapted
+the system to TESS data, processing 147\,568 TCEs. RAVEN
+\citep{hadjigeorghiou2025} used Bayesian gradient-boosted trees trained on
+synthetic false positive scenarios, achieving AUC $>0.97$.
+
+All of these systems require phase-folded input with a known period. None
+provides instance-level decomposed uncertainty.
+
+\subsection{Single-transit detection}
+
+\citet{hansen2024} applied a CNN ensemble to Kepler data, reporting $>80\%$
+recovery for single transits, but their method uses spacecraft diagnostic
+features beyond raw flux. \citet{salinas2025} used a Transformer on TESS
+full-frame images and identified 214 candidates, 88 of them single-transit,
+though without reporting depth-specific recovery rates. Citizen science efforts
+\citep{malik2025} have also contributed to monotransit catalogues.
+
+Our work differs in using a self-supervised world model that operates on raw
+flux alone, in providing quantitative recovery rates as a function of transit
+depth, and in conducting a blind search that produces a new candidate catalogue.
+
+\subsection{Uncertainty quantification in exoplanet science}
+
+ExoNet \citep{islam2026} introduced temperature scaling to transit detection,
+finding that 37.5\% of TESS candidates exceeded an 85\% confidence threshold
+before calibration. MC~Dropout has been applied to variable star classification
+\citep{cadizleyton2025} but not to transit detection. Conformal prediction has
+been used for exoplanet mass-radius estimation \citep{singer2025} but never
+for transit vetting. No published system combines decomposed uncertainty with
+transit detection.
+
+\subsection{World models in astronomical time series}
+
+\citet{muthukrishna2022} introduced prediction-based anomaly detection for
+astronomical transients. \citet{hones2021} applied a dual-VAE to detect
+anomalies \emph{within} known transit signals, but their system detects
+anomalies in transits, not transits themselves.
+
+Our work bridges these lines: temporal prediction for transit detection, where
+transit dips are 100--10\,000$\ppm$, buried in stellar variability that can be
+10--1000$\times$ larger.
+
+
+%----------------------------------------------------------------------
+\section{The EXOVEIL framework}
+\label{sec:method}
+%----------------------------------------------------------------------
+
+\subsection{Overview}
+
+\exoveil{} has four stages (Fig.~\ref{fig:architecture}): (1)~a world model
+predicts expected flux, (2)~a matched-filter detector identifies transit-shaped
+anomalies in the residuals, (3)~a learned classifier separates planets from
+false positives, and (4)~conformal prediction provides coverage-guaranteed
+rankings with decomposed uncertainty.
+
+\begin{figure*}
+    \centering
+    \includegraphics[width=\textwidth]{figures/architecture.pdf}
+    \caption{The \exoveil{} pipeline.}
+    \label{fig:architecture}
+\end{figure*}
+
+\subsection{World model architecture}
+
+The world model is a causal Transformer encoder (6 layers, 8 heads,
+$d_\mathrm{model} = 192$, feed-forward dimension 768, approximately 3.2 million
+parameters) trained to predict the next flux value given all preceding
+observations. It uses a learnable continuous time encoding with 16 sinusoidal
+basis functions to handle irregular cadence, and a learned detrending module
+that operates at $8\times$ downsampled resolution to remove low-frequency
+stellar variability while preserving transit ingress and egress features.
+
+The model is trained with transit-masked self-supervised learning: for
+planet-hosting stars in the training set, known transit regions are replaced
+with interpolated baselines before training. The model never sees a transit
+during training, making transit signals maximally anomalous at inference.
+
+Two output heads produce the predicted flux $\hat{y}_t$ and
+log-variance $\log \sigma^2_t$. Training uses Gaussian negative log-likelihood
+with variance regularisation.
+
+\subsection{Matched-filter transit detection}
+
+The prediction residuals $r_t = y_t - \hat{y}_t$ contain the transit signal
+mixed with prediction noise. We extract the signal using matched filtering:
+convolution with zero-mean box templates at durations of [3, 5, 7, 9, 13, 17,
+25] data points via FFT, taking the maximum response across durations.
+
+The world model's predicted variance provides inverse weights:
+$\tilde{r}_t = r_t / \sigma_t$. This makes the detector more sensitive in
+photometrically quiet regions and less susceptible to false triggers in noisy
+regions. A local threshold based on median absolute deviation accounts for
+non-stationary noise.
+
+\subsection{Learned classifier}
+
+Transit detection and classification are different problems. Our initial
+hand-crafted scoring achieved AUC~0.36---worse than random---because eclipsing
+binaries produce deeper residuals than planets. We train XGBoost on 21 features
+derived from the world model output (folded residual SNR, variance-normalised
+depth, epistemic uncertainty ratio) and stellar parameters (effective
+temperature, surface gravity, orbital period).
+
+\subsection{Conformal prediction and uncertainty decomposition}
+
+We apply split conformal prediction \citep{vovk2005} with $\alpha = 0.05$.
+Uncertainty decomposes into aleatoric (mean predicted variance) and epistemic
+(MC~Dropout variance across $T = 30$ passes). Each candidate is categorised as
+\emph{confident}, \emph{data-limited}, \emph{model-uncertain}, or
+\emph{ambiguous}.
+
+
+%----------------------------------------------------------------------
+\section{Data and experimental setup}
+\label{sec:data}
+%----------------------------------------------------------------------
+
+\subsection{Training data}
+
+The world model is trained on 16\,499 Kepler long-cadence light curves
+downloaded from the MAST archive, spanning the full Kepler DR25 catalogue.
+Training uses transit-masked self-supervised next-step prediction: for the
+$\sim$2\,000 planet-hosting stars, in-transit flux is replaced with
+interpolated baselines. The classifier is trained on $\sim$1\,000 labeled
+TCEs (388 planets, 579 false positives) with star-level splits to prevent
+leakage.
+
+\subsection{Single-transit injection-recovery}
+
+We inject synthetic limb-darkened transits (quadratic law, $u_1 = 0.3$,
+$u_2 = 0.2$) at eight depths (50--10\,000$\ppm$) with durations of 3--12 hours
+into 200 host stars. Classification-based systems cannot be evaluated on this
+test.
+
+\subsection{TESS LOPS2 validation}
+
+We download 2-minute cadence TESS light curves for 47 confirmed transiting
+planets in the PLATO LOPS2 field directly from the MAST archive. These are
+processed with the Kepler-trained model without any retraining or fine-tuning
+(zero-shot transfer).
+
+\subsection{PLATO cadence demonstration}
+
+TESS LOPS2 light curves are resampled to PLATO's 25-second cadence via
+interpolation, with added Gaussian noise at 50$\ppm$ per exposure (consistent
+with PLATO's expected noise budget for bright targets). Single transits are
+injected and detection is evaluated.
+
+
+%----------------------------------------------------------------------
+\section{Results}
+\label{sec:results}
+%----------------------------------------------------------------------
+
+\subsection{Classification performance}
+
+\begin{figure}
+    \centering
+    \includegraphics[width=\columnwidth]{figures/auc_progression.pdf}
+    \caption{Classification AUC through development. Hand-crafted scoring
+    (red) produced inverted results. Switching to learned features with
+    XGBoost (green) exceeded our target of 0.85.}
+    \label{fig:auc_progression}
+\end{figure}
+
+The XGBoost classifier achieves AUC~0.938 on the Kepler DR25 test set
+(Table~\ref{tab:benchmark}). ExoMiner achieves AUC~0.98, but processes
+multiple diagnostic inputs from the Data Validation module (centroid shifts,
+difference images, odd-even comparisons). \exoveil{} uses only the flux
+time series.
+
+\begin{table}
+    \caption{Classification performance on Kepler DR25.}
+    \label{tab:benchmark}
+    \centering
+    \begin{tabular}{lcccc}
+        \toprule
+        System & AUC & F1 & Input \\
+        \midrule
+        ExoMiner & 0.98 & 0.95 & DV diagnostics \\
+        RAVEN & 0.97 & 0.91 & Synthetic + BLS \\
+        \exoveil{} (ours) & 0.938 & 0.893 & Flux only \\
+        AstroNet & 0.96 & -- & Phase-folded flux \\
+        ExoNet & 0.955 & -- & Flux + stellar \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{Single-transit detection}
+
+\begin{figure*}
+    \centering
+    \includegraphics[width=\textwidth]{figures/single_transit_recovery.pdf}
+    \caption{Single-transit recovery rate vs.\ injected depth. ExoMiner and
+    AstroNet score 0\% at every depth by construction.}
+    \label{fig:recovery}
+\end{figure*}
+
+Table~\ref{tab:single_transit} presents recovery rates at two operating points.
+At $1000\ppm$, \exoveil{} recovers 32\% of injected transits (FP-corrected) in
+sensitive mode and 23\% in conservative mode. The recovery rate increases
+monotonically with depth, confirming genuine signal detection above the noise
+floor.
+
+\begin{table}
+    \caption{Single-transit injection-recovery at two thresholds.}
+    \label{tab:single_transit}
+    \centering
+    \begin{tabular}{rrrrr}
+        \toprule
+        Depth & \multicolumn{2}{c}{Sensitive ($3\sigma$)} & \multicolumn{2}{c}{Conservative ($4\sigma$)} \\
+        \cmidrule(lr){2-3} \cmidrule(lr){4-5}
+        (ppm) & Raw & FP-corr. & Raw & FP-corr. \\
+        \midrule
+        500 & 26.5\% & 12.3\% & 16.5\% & 10.7\% \\
+        1000 & 46.5\% & 32.3\% & 29.0\% & 23.2\% \\
+        2000 & 57.5\% & 43.3\% & 39.5\% & 33.7\% \\
+        5000 & 66.0\% & 51.8\% & 55.0\% & 49.2\% \\
+        10000 & 79.5\% & 65.3\% & 66.0\% & 60.2\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{Blind search of Kepler data}
+\label{sec:blind_search}
+
+We apply \exoveil{} in blind search mode to 3\,737 Kepler stars at a $4\sigma$
+threshold. The search recovers 2\,873 known confirmed planet signals, validating
+the detection pipeline. It also identifies 179 transit-like signals not present
+in the DR25 TCE catalogue, from 179 distinct stars.
+
+After vetting---removing signals consistent with eclipsing binaries (depth
+$>15\,000\ppm$, short duration with extreme depth, giant host stars with
+$\log g < 3.5$)---we retain:
+
+\begin{itemize}
+    \item 46 Tier~1 monotransit candidates: single events with SNR $> 10$ and
+    transit-consistent depth (200--15\,000$\ppm$)
+    \item 133 Tier~2 candidates: 1--3 events with SNR $> 8$
+\end{itemize}
+
+The strongest monotransit candidate is KIC~11706231 (SNR = 31.2,
+depth = 231$\ppm$, duration = 12.5 hours)---a Neptune-depth single-transit
+event on a cool dwarf ($T_\mathrm{eff} = 3274$~K). This is the type of
+long-period, small-planet signal that phase-folding-dependent systems
+structurally cannot detect.
+
+We emphasise that these are candidates, not confirmed planets. Confirmation
+requires follow-up observations (radial velocity, secondary eclipse search,
+centroid analysis) that are beyond the scope of this work. We release the
+full candidate catalogue as supplementary material.
+
+Of the 82 candidates with depths in the super-Earth range (50--300$\ppm$),
+several orbit cool dwarfs where even shallow transits correspond to
+potentially rocky planets. These represent high-priority follow-up targets
+for ground-based facilities.
+
+\subsection{Cross-mission validation: TESS LOPS2}
+
+To test whether \exoveil{} generalises beyond its Kepler training data, we
+apply the Kepler-trained model directly to TESS light curves---without any
+retraining or fine-tuning.
+
+We download 2-minute cadence light curves for 47 confirmed transiting planets
+in the PLATO LOPS2 field. \exoveil{} detects transit signals in all 47
+systems (100\% recovery), including long-period planets (TOI-4562~b,
+$P = 225$~d; TOI-4507~b, $P = 105$~d) and shallow transits (GJ~238~b,
+$160\ppm$; TOI-500~b, $249\ppm$).
+
+This zero-shot transfer result is notable because Kepler and TESS have
+different cadences (29.4~min vs.\ 2~min), different noise characteristics,
+different systematics, and different stellar populations. The world model's
+ability to generalise across these differences suggests it has learned
+genuine stellar physics rather than Kepler-specific artefacts.
+
+\subsection{PLATO cadence demonstration}
+
+PLATO will observe at 25-second cadence, providing $\sim$70$\times$ more
+data points per transit than Kepler. We test whether this higher temporal
+resolution improves single-transit detection by resampling TESS LOPS2 light
+curves to 25-second cadence with realistic PLATO noise (50$\ppm$ per exposure).
+
+In preliminary tests, \exoveil{} achieves detection down to $100\ppm$
+depth with SNR $> 30$. The improvement over Kepler cadence is consistent
+with the expected $\sqrt{N}$ scaling: a 6-hour transit contains 864 data
+points at 25-second cadence versus 12 at 30-minute cadence, yielding
+$\sim 8.5\times$ better SNR.
+
+While the sample size is small and these results should be treated as
+indicative rather than definitive, they suggest that the world-model
+approach will benefit substantially from PLATO's observing strategy.
+
+\subsection{Conformal coverage}
+
+\begin{figure}
+    \centering
+    \includegraphics[width=\columnwidth]{figures/conformal_scores.pdf}
+    \caption{Score distribution with conformal threshold (95.9\% coverage).}
+    \label{fig:conformal}
+\end{figure}
+
+Split conformal prediction achieves 95.9\% empirical coverage against a
+95\% nominal level---the first such application in transit detection
+\citep[cf.][for mass-radius estimation]{singer2025}.
+
+
+%----------------------------------------------------------------------
+\section{Discussion}
+\label{sec:discussion}
+%----------------------------------------------------------------------
+
+\subsection{Detection versus classification}
+
+The world model excels at detecting that an anomaly exists. It is less
+effective at determining what the anomaly is---our initial hand-crafted
+scoring achieved AUC~0.36 because eclipsing binaries produce deeper
+residuals than planets. This failure taught us that detection and
+classification are distinct problems requiring distinct solutions.
+The two-stage architecture (world model for detection, XGBoost for
+classification) emerged from this insight.
+
+\subsection{Limitations}
+
+Our single-transit sensitivity drops below $500\ppm$ at Kepler cadence.
+Earth-like transits ($84\ppm$) remain out of reach from a single transit
+at 30-minute cadence, though our PLATO cadence results suggest the
+sensitivity boundary shifts substantially at higher temporal resolution.
+
+The 179 blind-search candidates require follow-up validation. While we
+apply basic vetting (EB depth and duration filters, giant star removal),
+dedicated false positive analysis---centroid motion, odd-even depth
+comparison, spectroscopic follow-up---is needed to confirm any individual
+candidate.
+
+The Transformer backbone's $O(n^2)$ attention complexity limits processing
+to windowed segments of $\sim$500 points. A linear-complexity backbone
+(e.g., Mamba) would enable processing full 65\,000-point Kepler light
+curves in a single pass, potentially improving both prediction quality
+and detection sensitivity.
+
+\subsection{Implications for PLATO}
+
+ESA's PLATO mission \citep{rauer2025} will observe over 200\,000 stars at
+25-second cadence. Its current detection pipeline relies on classical methods
+(BLS, TLS, DST) without ML components. Our results suggest three ways
+\exoveil{} could contribute:
+
+First, few-transit detection. An Earth analog in the PLATO field transits
+2--3 times in two years. The world-model approach detects individual events
+without requiring periodicity.
+
+Second, our 100\% recovery rate on TESS planets in the LOPS2 field, achieved
+without any TESS-specific training, demonstrates that the system generalises
+across missions. Adaptation to PLATO data may require minimal fine-tuning.
+
+Third, the PLATO cadence results show detection reaching $100\ppm$---close
+to the Earth-analog depth of $84\ppm$. With PLATO's lower noise floor and
+multi-camera fusion (24 simultaneous cameras), the $84\ppm$ target may
+become achievable.
+
+We release \exoveil{} as \texttt{pip install exoveil} to enable the community
+to test and build upon this approach.
+
+
+%----------------------------------------------------------------------
+\section{Conclusions}
+\label{sec:conclusions}
+%----------------------------------------------------------------------
+
+We have presented \exoveil{}, a prediction-based transit detection system
+that reframes the problem from classification to anomaly detection. Our
+main results:
+
+\begin{enumerate}
+    \item A blind search of 3\,737 Kepler stars identifies 179 new
+    transit-like signals not in the DR25 TCE catalogue, including 46
+    monotransit candidates. The strongest is KIC~11706231
+    (SNR = 31.2, 231$\ppm$)---a Neptune-depth single transit on a cool dwarf.
+
+    \item Single-transit injection-recovery yields 32\% recovery at
+    $1000\ppm$ depth---a task that classification-based systems cannot
+    attempt by construction.
+
+    \item Zero-shot transfer to TESS recovers 47/47 confirmed planets in the
+    PLATO LOPS2 field without retraining, including long-period
+    ($P > 100$~d) and shallow ($< 250\ppm$) transits.
+
+    \item At PLATO's 25-second cadence, detection sensitivity reaches
+    $100\ppm$, approaching the Earth-analog regime.
+
+    \item Conformal prediction provides formal 95\% coverage guarantees on
+    candidate rankings---a first in transit detection.
+\end{enumerate}
+
+\exoveil{} does not replace classification systems---it extends detection to
+regimes they cannot reach. The code, pretrained model, and candidate catalogue
+are available at \texttt{pip install exoveil} and
+\url{https://github.com/pratikpriyanshu/exoveil}.
+
+\begin{acknowledgements}
+We thank the Kepler and TESS teams for public data access through MAST.
+P.P.\ acknowledges support from SRH Hochschule Heidelberg.
+\end{acknowledgements}
+
+\bibliographystyle{aa}
+\bibliography{refs}
+
+\end{document}
